@@ -81,10 +81,10 @@ func requestAcceptsGzip(h *fasthttp.RequestHeader) bool {
 
 // Checking one directive does not require constructing a map of every value.
 func hasCacheDirective(h *fasthttp.ResponseHeader, wanted string) bool {
-	for _, line := range h.PeekAll("Cache-Control") {
-		for part := range strings.SplitSeq(string(line), ",") {
-			name, _, _ := strings.Cut(part, "=")
-			if strings.EqualFold(strings.TrimSpace(name), wanted) {
+	for line := range responseHeaderValues(h, "Cache-Control") {
+		for part := range bytes.SplitSeq(line, []byte(",")) {
+			name, _, _ := bytes.Cut(part, []byte("="))
+			if bytes.EqualFold(bytes.TrimSpace(name), []byte(wanted)) {
 				return true
 			}
 		}

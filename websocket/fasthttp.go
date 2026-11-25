@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/BinaryBinx/bingo/internal/requestcontext"
 	"github.com/BinaryBinx/bingo/internal/responsemeta"
 	"github.com/valyala/fasthttp"
 )
@@ -35,9 +36,18 @@ func (w *WebSocketUpgrader) UpgradeFastHTTP(ctx *fasthttp.RequestCtx, handler fu
 	ctx.SetStatusCode(http.StatusSwitchingProtocols)
 	ctx.HijackSetNoResponse(true)
 	transport := ctx.Conn()
+	work := requestcontext.Tracker(ctx)
 	ctx.Hijack(func(bufferedConn net.Conn) {
 		raw := &ownedHijackConn{Conn: bufferedConn, transport: transport}
 		defer raw.Close()
+		// fasthttp can discard a scheduled hijack. Admit work only once its
+		// callback actually runs, atomically with App shutdown sealing admission.
+		if work != nil {
+			if !work.TryStart() {
+				return
+			}
+			defer work.Done()
+		}
 		if err := raw.SetDeadline(time.Now().Add(defaultOperationTimeout)); err != nil {
 			return
 		}

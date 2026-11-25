@@ -159,6 +159,7 @@ func TestShutdownDeadlineClosesUnresponsivePeers(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown: %v", err)
 	}
+	waitManagerDrain(t, u.manager)
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("shutdown exceeded total deadline: %s", elapsed)
 	}
@@ -166,7 +167,7 @@ func TestShutdownDeadlineClosesUnresponsivePeers(t *testing.T) {
 		select {
 		case <-conn.closeDone:
 		default:
-			t.Fatal("shutdown returned before transport cleanup")
+			t.Fatal("ShutdownDone closed before transport cleanup completed")
 		}
 	}
 	if u.manager.Count() != 0 {

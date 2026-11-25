@@ -46,11 +46,23 @@ func SetCopy(ctx *fasthttp.RequestCtx, src []byte) {
 		return
 	}
 
+	_ = ctx.Response.CloseBodyStream()
 	var body *buffer
-	select {
-	case body = <-buffers:
-	default:
-		body = new(buffer)
+	if pending, ok := ctx.UserValue(pendingKey{}).(pendingBody); ok {
+		// SwapBody returns storage owned by the response, even if middleware
+		// installed a borrowed raw body or moved the original buffer elsewhere.
+		owned := ctx.Response.SwapBody(nil)
+		if pending.buffer.owns(owned) {
+			body = pending.buffer
+			body.data = owned
+		}
+	}
+	if body == nil {
+		select {
+		case body = <-buffers:
+		default:
+			body = new(buffer)
+		}
 	}
 	if cap(body.data) < len(src) {
 		// Round up so nearby response sizes reuse the same storage and small
@@ -60,9 +72,12 @@ func SetCopy(ctx *fasthttp.RequestCtx, src []byte) {
 	}
 	body.data = body.data[:len(src)]
 	copy(body.data, src)
-	_ = ctx.Response.CloseBodyStream()
 	ctx.Response.SwapBody(body.data)
 	ctx.SetUserValue(pendingKey{}, pendingBody{body})
+}
+
+func (b *buffer) owns(data []byte) bool {
+	return len(data) > 0 && &data[0] == &b.data[0] && cap(data) <= maxBodySize
 }
 
 // Arm registers recycling on normal handler return, once the final response is known.
@@ -85,11 +100,11 @@ func (b *buffer) Close() error {
 	}
 	// Middleware may replace, expand or move the original body. Reclaim only
 	// our own allocation, never a replacement or somebody else's stream.
-	if body := resp.Body(); len(body) == 0 || &body[0] != &b.data[0] {
+	if !b.owns(resp.Body()) {
 		return nil
 	}
 	owned := resp.SwapBody(nil)
-	if len(owned) == 0 || &owned[0] != &b.data[0] || cap(owned) > maxBodySize {
+	if !b.owns(owned) {
 		return nil
 	}
 	b.data = owned[:0]

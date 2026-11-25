@@ -144,12 +144,12 @@ func serveStatic(ctx *fasthttp.RequestCtx, r *os.Root, cfg StaticConfig, cache *
 		cache.delete(name)
 		return false
 	}
-	if cached && item.size == info.Size() && item.modTime.Equal(info.ModTime()) {
+	etag := staticETag(cfg, info)
+	if cached && item.size == info.Size() && item.modTime.Equal(info.ModTime()) && item.etag == etag {
 		serveStaticSnapshot(ctx, item, cfg)
 		return true
 	}
 	contentType := mime.TypeByExtension(filepath.Ext(name))
-	etag := staticETag(cfg, info)
 	// HEAD and conditional responses need no file body. For ordinary GETs,
 	// leave the response untouched until Open and its regular-file check succeed;
 	// a vanished/replaced/unreadable file must fall through without file headers.
@@ -209,7 +209,7 @@ func serveStatic(ctx *fasthttp.RequestCtx, r *os.Root, cfg StaticConfig, cache *
 		return true
 	}
 	item = staticSnapshot{body: data, modTime: info.ModTime(), size: int64(len(data)), contentType: contentType, lastModified: info.ModTime().UTC().Format(http.TimeFormat), etag: etag}
-	cost := int64(len(data) + len(name) + len(item.contentType) + len(item.lastModified) + len(item.etag) + 224)
+	cost := int64(cap(data)) + int64(len(name)+len(item.contentType)+len(item.lastModified)+len(item.etag)+224)
 	cache.put(name, item, cost, time.Now().Add(cfg.TTL))
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	ctx.SetBody(data)
@@ -253,6 +253,13 @@ func staticBody(ctx *fasthttp.RequestCtx, f *os.File, info os.FileInfo, limit in
 		return nil, true, nil
 	}
 	err = f.Close()
+	// A truncation during the read can otherwise pin the entire preallocation
+	// for the lifetime of a tiny snapshot. Keep the common sentinel-byte path.
+	if len(data) == 0 {
+		data = nil
+	} else if len(data) < cap(data)/2 {
+		data = bytes.Clone(data)
+	}
 	return data, false, err
 }
 

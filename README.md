@@ -277,7 +277,7 @@ app.GET("/ws", func(ctx *core.RequestContext) {
 
 回调返回时自动关闭连接；该升级器由 App 关闭流程管理。独立创建的升级器由调用方关闭。`Upgrade` 在 HTTP 劫持后直接向套接字写握手结果，返回错误时不要再追加 HTTP 响应。
 
-`BroadcastContext`、`BroadcastTextContext`、`BroadcastBinaryContext` 接受整个广播批次的期限并返回错误；排队也计入期限，最多 32 个发送工作协程，按需启动并在连续广播之间复用；空闲 30 秒或管理器关闭时退出，单连接广播直接执行。JSON 在批次获得发送资格后只编码一次。连接提供 `CloseWithContext`，管理器提供 `ShutdownWithContext`；到期会关闭底层连接并等待清理完成。已有 `Shutdown(ctx)` 继续保留 5 秒总上限。
+`BroadcastContext`、`BroadcastTextContext`、`BroadcastBinaryContext` 接受整个广播批次的期限并返回错误；排队也计入期限，最多 32 个发送工作协程，按需启动并在连续广播之间复用；空闲 30 秒或管理器关闭时退出，单连接广播直接执行。JSON 在批次获得发送资格后只编码一次。连接的 `CloseWithContext` 到期会强制关闭底层连接并等待清理完成。管理器的 `ShutdownWithContext` 到期会触发强制关闭并返回 context 错误。需要等待所有在途升级和传输清理完成时，可等待 `<-manager.ShutdownDone()`。已有 `Shutdown(ctx)` 保留 5 秒总上限。
 
 WebSocket 默认读写超时仍为 30 秒，设为 0 可禁用对应操作超时。连接管理器默认空闲期限为 1 小时，收到 ping/pong 也刷新活动时间；无连接时停止清理任务。聊天示例继续使用独立的有界发送队列，以隔离慢客户端。
 
@@ -450,7 +450,7 @@ app.Use(middleware.LoggerWithConfig(middleware.LoggerConfig{
 
 `SaveConfig` 使用同目录临时文件、同步写入和替换，保留已有文件权限；新文件使用 0600。Windows 使用专用替换 API，并处理长路径与替换失败后的只读临时文件清理。
 
-`ShutdownWithContext` 首先停止业务准入并取消应用上下文，HTTP 和 WebSocket 同时停止接入并排空；通过 `OnStopping(func(context.Context) error)` 通知生产者停止、关闭自有 hijack 连接。HTTP 响应流、WebSocket 传输和超时后台业务（包括延迟资源清理）全部结束后，才执行 `OnShutdown(func(context.Context) error)` 释放数据库池、静态目录等依赖。已有负责关闭自有 hijack 的 OnShutdown 回调应迁移到 OnStopping；聊天室示例已迁移。两阶段回调分别按注册顺序执行，须遵守 context，不能递归调用 Shutdown。
+`ShutdownWithContext` 首先停止业务准入并取消应用上下文，HTTP 和 WebSocket 同时停止接入并排空；通过 `OnStopping(func(context.Context) error)` 通知生产者停止、关闭自有 hijack 连接。HTTP 响应流、WebSocket 传输、已启动的 `UpgradeFastHTTP` 业务回调和超时后台业务（包括延迟资源清理）全部结束后，才执行 `OnShutdown(func(context.Context) error)` 释放数据库池、静态目录等依赖。已有负责关闭自有 hijack 的 OnShutdown 回调应迁移到 OnStopping；聊天室示例已迁移。两阶段回调分别按注册顺序执行，须遵守 context，不能递归调用 Shutdown。
 
 第一个关闭调用设置共同预算，其余调用可使用更短的等待期限。达到期限会返回 context 错误，`Run` 也会返回错误，不把仍运行的业务当作关闭成功。若业务忽略取消，协调器在后台等它实际退出后才执行资源清理，传入的是原始（可能已过期的）关闭 context；这需要调用方在超时返回后继续保留进程。正常情况下 `Run` 等待完整清理后返回；直接使用 `Serve` 时，它只等待监听停止，调用方仍须等待 Shutdown。
 

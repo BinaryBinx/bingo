@@ -150,7 +150,12 @@ func (app *App) shutdown(ctx context.Context, upgrader *websocket.WebSocketUpgra
 	go func() { httpDone <- app.server.Shutdown() }()
 	wsDone := make(chan error, 1)
 	if upgrader != nil {
-		go func() { wsDone <- upgrader.GetManager().ShutdownWithContext(ctx) }()
+		go func() {
+			manager := upgrader.GetManager()
+			err := manager.ShutdownWithContext(ctx)
+			<-manager.ShutdownDone()
+			wsDone <- err
+		}()
 	} else {
 		wsDone <- nil
 	}

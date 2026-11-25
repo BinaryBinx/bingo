@@ -54,13 +54,14 @@ func TestShutdownDoesNotWaitForBroadcastEncoder(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("shutdown waited for application JSON encoder")
 	}
+	waitManagerDrain(t, u.manager)
 	if u.manager.Count() != 0 || !connection.IsClosed() {
-		t.Fatal("shutdown returned with an owned connection")
+		t.Fatal("manager retained an owned connection after drain")
 	}
 	select {
 	case <-connection.closeDone:
 	default:
-		t.Fatal("shutdown returned before transport cleanup completed")
+		t.Fatal("ShutdownDone closed before transport cleanup completed")
 	}
 	for i := 0; i < cap(queued); i++ {
 		select {

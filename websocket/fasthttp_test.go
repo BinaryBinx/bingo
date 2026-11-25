@@ -198,6 +198,7 @@ func TestFastHTTPShutdownUnblocksSessionRead(t *testing.T) {
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer stop()
 	_ = u.manager.ShutdownWithContext(shutdownCtx)
+	waitManagerDrain(t, u.manager)
 	select {
 	case <-finished:
 	case <-ctx.Done():

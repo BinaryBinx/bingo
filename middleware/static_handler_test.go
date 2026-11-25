@@ -20,6 +20,55 @@ func writeStaticFixture(t *testing.T, root, body string) {
 	}
 }
 
+func TestMutableSnapshotRevalidatesStrongETag(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "asset.txt")
+	staged := filepath.Join(root, "staged")
+	stamp := time.Unix(1710000000, 0)
+	for name, contents := range map[string]string{path: "old", staged: "new"} {
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStaticHandler(root, StaticConfig{ETag: func(info os.FileInfo) string {
+		if os.SameFile(info, original) {
+			return `"v1"`
+		}
+		return `"v2"`
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	h := s.Middleware(func(*fasthttp.RequestCtx) { t.Fatal("missing file") })
+	check := func(method, ifNone string, status int, tag, body string) {
+		t.Helper()
+		c := requestContext(t, "/asset.txt", nil)
+		c.Request.Header.SetMethod(method)
+		if ifNone != "" {
+			c.Request.Header.Set("If-None-Match", ifNone)
+		}
+		h(c)
+		if c.Response.StatusCode() != status || string(c.Response.Header.Peek("ETag")) != tag || string(c.Response.Body()) != body {
+			t.Fatalf("%s If-None-Match %q: got %d, ETag %q, body %q", method, ifNone, c.Response.StatusCode(), c.Response.Header.Peek("ETag"), c.Response.Body())
+		}
+	}
+	check("GET", "", 200, `"v1"`, "old")
+	if err := os.Rename(staged, path); err != nil {
+		t.Fatal(err)
+	}
+	check("HEAD", `"v1"`, 200, `"v2"`, "")
+	check("GET", `"v1"`, 200, `"v2"`, "new")
+	check("GET", `"v2"`, 304, `"v2"`, "")
+}
+
 func TestStaticImmutablePrefixIsScopedToDirectory(t *testing.T) {
 	root := t.TempDir()
 	for _, dir := range []string{"build", "build-old"} {

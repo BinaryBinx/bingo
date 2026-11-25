@@ -1,16 +1,72 @@
 package websocket
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	coderws "github.com/coder/websocket"
 )
+
+func waitManagerDrain(t *testing.T, manager *ConnectionManager) {
+	t.Helper()
+	select {
+	case <-manager.ShutdownDone():
+	case <-time.After(time.Second):
+		t.Fatal("manager cleanup did not finish")
+	}
+}
+
+type blockedHijacker struct {
+	*httptest.ResponseRecorder
+	entered, release chan struct{}
+}
+
+func (w *blockedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(w.entered)
+	<-w.release
+	return nil, nil, errors.New("hijack interrupted")
+}
+
+func TestShutdownDeadlineWithBlockedHijacker(t *testing.T) {
+	u := NewWebSocketUpgrader(nil)
+	w := &blockedHijacker{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(w.release) })
+	defer release()
+	go u.Upgrade(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	select {
+	case <-w.entered:
+	case <-time.After(time.Second):
+		t.Fatal("upgrade did not reach hijacker")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- u.manager.ShutdownWithContext(ctx) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown with a blocked hijacker: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown waited for the hijacker past its deadline")
+	}
+	select {
+	case <-u.manager.ShutdownDone():
+		t.Fatal("manager reported cleanup before the hijacker returned")
+	default:
+	}
+	release()
+	waitManagerDrain(t, u.manager)
+}
 
 func TestCloseNowInterruptsExistingHandshake(t *testing.T) {
 	u, c, _ := reviewPair(t)
@@ -73,6 +129,7 @@ func TestManagerShutdownManyUnresponsivePeers(t *testing.T) {
 	defer cancel()
 	started := time.Now()
 	u.manager.Shutdown(ctx)
+	waitManagerDrain(t, u.manager)
 	elapsed := time.Since(started)
 	t.Logf("130 unresponsive peers shut down in %v", elapsed)
 	if elapsed > time.Second || u.manager.Count() != 0 {
@@ -151,5 +208,29 @@ func TestConcurrentShutdownWaitsForSameCleanup(t *testing.T) {
 	case <-second:
 	case <-time.After(time.Second):
 		t.Fatal("second shutdown stuck")
+	}
+}
+
+func TestLaterShutdownDeadlineForcesActiveDrain(t *testing.T) {
+	u, _, _ := reviewPair(t)
+	first := make(chan error, 1)
+	go func() { first <- u.manager.ShutdownWithContext(context.Background()) }()
+	select {
+	case <-u.manager.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("first caller did not start shutdown")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := u.manager.ShutdownWithContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second caller returned %v", err)
+	}
+	select {
+	case err := <-first:
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("first caller lost the shutdown cause: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second caller did not interrupt the outstanding close handshake")
 	}
 }

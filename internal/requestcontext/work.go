@@ -7,7 +7,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// WorkTracker accounts for timeout wrappers and their detached business work.
+// WorkTracker accounts for timeout workers and hijacked WebSocket callbacks.
 // The low bit seals admission; the remaining bits count live references. Stop
 // and TryStart are atomic with respect to each other, so drain cannot miss a
 // worker racing shutdown. Synchronous HTTP requests are drained by fasthttp.
@@ -58,9 +58,15 @@ func WithWorkTracker(parent context.Context, tracker *WorkTracker) context.Conte
 	return context.WithValue(parent, workKey{}, tracker)
 }
 
+// Tracker returns the App tracker without retaining the pooled RequestCtx.
+func Tracker(ctx *fasthttp.RequestCtx) *WorkTracker {
+	tracker, _ := From(ctx).Value(workKey{}).(*WorkTracker)
+	return tracker
+}
+
 // StartWork seals admission against shutdown. Callers outside an App have no
 // tracker; their own server is responsible for the middleware lifecycle.
 func StartWork(ctx *fasthttp.RequestCtx) (*WorkTracker, bool) {
-	tracker, _ := From(ctx).Value(workKey{}).(*WorkTracker)
+	tracker := Tracker(ctx)
 	return tracker, tracker == nil || tracker.TryStart()
 }

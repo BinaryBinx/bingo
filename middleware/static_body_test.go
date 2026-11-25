@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/valyala/fasthttp"
 )
@@ -71,6 +72,43 @@ func TestStaticBodyPresizingHandlesMutableFiles(t *testing.T) {
 type staticBodySizedInfo struct {
 	os.FileInfo
 	size int64
+}
+
+func TestShrinkingSnapshotRetainedCapacity(t *testing.T) {
+	const initialSize = 1 << 20
+	for _, size := range []int{0, 1, initialSize * 3 / 4} {
+		root := t.TempDir()
+		writeStaticFixture(t, root, strings.Repeat("a", initialSize))
+		calls := 0
+		s, err := NewStaticHandler(root, StaticConfig{ETag: func(os.FileInfo) string {
+			calls++
+			if calls == 2 { // The descriptor was statted, but has not been read yet.
+				if err := os.Truncate(filepath.Join(root, "asset.txt"), int64(size)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return ""
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		c := requestContext(t, "/asset.txt", nil)
+		s.Middleware(func(*fasthttp.RequestCtx) { t.Fatal("missing file") })(c)
+		item, ok := s.cache.get("asset.txt", time.Now())
+		if !ok || len(item.body) != size || len(c.Response.Body()) != size {
+			t.Fatalf("shrink to %d: cached=%t, snapshot=%d, response=%d", size, ok, len(item.body), len(c.Response.Body()))
+		}
+		if size <= 1 && cap(item.body) > 64 {
+			t.Fatalf("%d-byte snapshot retained %d bytes", size, cap(item.body))
+		}
+		s.cache.mu.Lock()
+		accounted := s.cache.bytes
+		s.cache.mu.Unlock()
+		if accounted < int64(cap(item.body)) {
+			t.Fatalf("shrink to %d: charged %d bytes for a %d-byte backing array", size, accounted, cap(item.body))
+		}
+	}
 }
 
 func (i staticBodySizedInfo) Size() int64 { return i.size }

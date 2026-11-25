@@ -31,6 +31,7 @@ type ConnectionManager struct {
 	broadcastScratch []*Connection // mu guards the slice header, broadcastGate guards its contents
 	broadcastWorkers connectionExecutor
 	shutdownDone     chan struct{}
+	forceShutdown    context.CancelCauseFunc
 	shutdownErr      error
 }
 
@@ -327,15 +328,20 @@ func (m *ConnectionManager) cleanupConnections(ctx context.Context, timeout time
 
 // ShutdownWithContext permanently stops admission, aborts in-flight handshakes,
 // and waits for connections, broadcast deliveries and idle scanners. At the
-// deadline all owned transports are forcibly closed before returning. Application
-// JSON encoders are not awaited; they cannot begin delivery after shutdown starts.
+// caller's deadline it requests forced transport closure and returns ctx.Err().
+// ShutdownDone signals when all handshakes and transport cleanup have ended.
+// Application JSON encoders cannot begin delivery after shutdown starts.
 func (m *ConnectionManager) ShutdownWithContext(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.closed.Load() {
 		m.closed.Store(true)
 		m.broadcastScratch = nil
 		m.cancel()
-		go m.shutdown(ctx)
+		// Each caller signals its own cancellation below. Keep the coordinator
+		// independent of request-scoped values after that caller returns.
+		closeCtx, force := context.WithCancelCause(context.Background())
+		m.forceShutdown = force
+		go m.shutdown(closeCtx)
 	}
 	m.mu.Unlock()
 	select {
@@ -345,26 +351,31 @@ func (m *ConnectionManager) ShutdownWithContext(ctx context.Context) error {
 		}
 		return m.shutdownErr
 	case <-ctx.Done():
-		m.forceCloseAll()
-		<-m.shutdownDone
+		m.forceShutdown(ctx.Err())
 		return ctx.Err()
 	}
 }
 
 func (m *ConnectionManager) shutdown(ctx context.Context) {
+	defer m.forceShutdown(nil)
 	m.shutdownErr = parallelConnections(m.GetAll(), func(conn *Connection) error { return conn.CloseWithContext(ctx) })
-	m.upgrades.Wait()
 	m.deliveries.Wait()
 	m.broadcastWorkers.close()
 	m.cleanup.Wait()
+	m.upgrades.Wait()
+	if cause := context.Cause(ctx); cause != nil {
+		if m.shutdownErr == nil || m.shutdownErr == ctx.Err() {
+			m.shutdownErr = cause
+		} else {
+			m.shutdownErr = errors.Join(m.shutdownErr, cause)
+		}
+	}
 	close(m.shutdownDone)
 }
 
-func (m *ConnectionManager) forceCloseAll() {
-	for _, conn := range m.GetAll() {
-		conn.forceTransportClose()
-	}
-}
+// ShutdownDone closes when all manager-owned work has finished, even if a
+// ShutdownWithContext caller has already returned a deadline error.
+func (m *ConnectionManager) ShutdownDone() <-chan struct{} { return m.shutdownDone }
 
 // Shutdown retains the original five-second upper bound and caller context API.
 func (m *ConnectionManager) Shutdown(ctx context.Context) {

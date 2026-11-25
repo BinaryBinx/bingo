@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/BinaryBinx/bingo/middleware"
+	"github.com/BinaryBinx/bingo/websocket"
+	coderws "github.com/coder/websocket"
 	"github.com/valyala/fasthttp"
 )
 
@@ -50,6 +53,70 @@ func waitPhase(t *testing.T, done <-chan struct{}) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("shutdown phase did not finish")
 	}
+}
+
+func TestShutdownWaitsForWebSocketCallbackAfterTransportCloses(t *testing.T) {
+	app := NewApp(DefaultConfig())
+	upgrader := app.GetWebSocketUpgrader()
+	entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	app.GET("/", func(c *RequestContext) {
+		if err := upgrader.UpgradeFastHTTP(c.RequestCtx, func(*websocket.Connection) {
+			close(entered)
+			<-release
+			close(exited)
+		}); err != nil {
+			t.Errorf("upgrade: %v", err)
+		}
+	})
+	cleaned := make(chan struct{})
+	if err := app.OnShutdown(func(context.Context) error {
+		select {
+		case <-exited:
+		default:
+			t.Error("OnShutdown ran while the WebSocket handler was using app resources")
+		}
+		close(cleaned)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	url := servePhaseApp(t, app)
+	t.Cleanup(func() { _ = app.Shutdown() })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	peer, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(url, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.CloseNow()
+	waitPhase(t, entered)
+	peer.CloseRead(ctx)
+
+	// Let the handshake finish gracefully while the business callback is still
+	// using its resources, then exhaust the caller's independent budget.
+	budget, stop := context.WithCancel(context.Background())
+	defer stop()
+	result := make(chan error, 1)
+	go func() { result <- app.ShutdownWithContext(budget) }()
+	waitPhase(t, upgrader.GetManager().ShutdownDone())
+	stop()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("shutdown with a live callback returned %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("shutdown ignored cancellation")
+	}
+	select {
+	case <-cleaned:
+		t.Fatal("shutdown released resources before callback exit")
+	default:
+	}
+	unblock()
+	waitPhase(t, cleaned)
 }
 
 func TestShutdownReleasesResourcesAfterInflightHTTP(t *testing.T) {

@@ -40,6 +40,22 @@ func TestCompressPreservesIntegrityMetadata(t *testing.T) {
 	}
 }
 
+func TestCompressHonorsMixedCaseNoTransform(t *testing.T) {
+	body := strings.Repeat("preserve this representation", 128)
+	h := Compress()(func(c *fasthttp.RequestCtx) {
+		c.Response.Header.DisableNormalizing()
+		c.Response.Header.Add("Cache-Control", "public")
+		c.Response.Header.Add("cache-control", "max-age=60, No-Transform")
+		c.SetContentType("text/plain")
+		c.SetBodyString(body)
+	})
+	c := requestContext(t, "/", map[string]string{"Accept-Encoding": "gzip"})
+	h(c)
+	if encoding := c.Response.Header.Peek("Content-Encoding"); len(encoding) != 0 || string(c.Response.Body()) != body {
+		t.Fatalf("no-transform response changed: encoding=%q, length=%d", encoding, len(c.Response.Body()))
+	}
+}
+
 func TestCompressPreservesDeclaredIntegrityTrailers(t *testing.T) {
 	for _, header := range []string{"content-digest", "repr-digest", "digest", "signature", "signature-input"} {
 		t.Run(header, func(t *testing.T) {

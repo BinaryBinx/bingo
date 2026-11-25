@@ -17,6 +17,37 @@ func (f observeJSONCleanup) Close() error {
 	return nil
 }
 
+func BenchmarkJSONLargeRewrites(b *testing.B) {
+	payload := &struct {
+		Text string `json:"text"`
+	}{strings.Repeat("a", 64<<10)}
+	for _, writes := range []int{1, 2, 3} {
+		b.Run(fmt.Sprintf("%d", writes), func(b *testing.B) {
+			cfg := DefaultConfig()
+			cfg.RunMode = RunModeRelease
+			app := NewApp(cfg)
+			app.GET("/", func(c *RequestContext) {
+				for range writes {
+					if err := c.JSON(200, payload); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			var ctx fasthttp.RequestCtx
+			var req fasthttp.Request
+			req.SetRequestURI("/")
+			ctx.Init(&req, nil, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Request.SetRequestURI("/")
+				app.handleRequest(&ctx)
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+			}
+		})
+	}
+}
+
 func TestSnapshotHitBodyOwnership(t *testing.T) {
 	body := strings.Repeat("ab", 32<<10) + "01234567890"
 	for _, mode := range []string{"Cache", "Static", "StaticRange"} {
