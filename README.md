@@ -442,7 +442,7 @@ app.Use(middleware.LoggerWithConfig(middleware.LoggerConfig{
 
 `BindJSON` 默认复制字符串，避免长期保存一个字段却留住整个 JSON 缓冲。确定所有解码字段仅在本次请求中使用时，可以在创建 App 前设置 `config.JSONCopyStrings = false`。`ReduceMemoryUsage` 也可在配置中按吞吐/内存目标选择。
 
-在默认开启 `ReduceMemoryUsage` 的 App HTTP 路径上，原生 Sonic 生成的 32–256 KiB JSON 正文可使用独立的响应缓冲池。缓冲在发送完成后回收，最多保留 32 个空闲缓冲和 8 MiB 容量。正文在中间件中仍可追加、压缩或替换。
+默认启用 `ReduceMemoryUsage` 时，App 会为 32–256 KiB 的原生 Sonic JSON 响应、响应缓存命中和静态快照命中复用同一个缓冲池。静态范围请求按实际返回的字节数判断。每个响应都有自己的可写正文，中间件可以修改、压缩或替换它。缓冲在发送完成后回收，所有 App 合计最多保留 32 个空闲缓冲，总容量上限为 8 MiB。关闭该选项或单独使用 fasthttp 中间件时，快照通过 fasthttp 的正文缓冲复制。
 
 `NewApp` 保存独立的配置副本，`GetConfig` 返回生效配置快照；修改原配置或返回值不会改变运行中的 Server。需要严格拒绝错误配置时使用 `NewAppChecked`；文件与环境变量加载会统一校验，失败时不提交部分环境变量。环境超时单位仍为秒，JSON 配置里的 `time.Duration` 数值单位仍为纳秒。
 
@@ -477,6 +477,15 @@ JSON 的三组 HTTP 基准分别测量单独的大响应、用小响应预热 fa
 go test ./core -run '^$' -bench '^BenchmarkJSONLargeHTTP$' -benchtime=3000x -benchmem
 go test ./core -run '^$' -bench '^BenchmarkJSONLargeAfterSmallWarmupHTTP$' -benchtime=3000x -benchmem
 go test ./core -run '^$' -bench '^BenchmarkJSONMixedHTTP$' -benchtime=3000x -benchmem
+```
+
+响应缓存和静态快照也各有独立的 HTTP 命中基准。`Isolated` 测量单一大小的响应，`AfterSmallWarmup` 先用 85,000 个小响应预热缓冲池。`64KiB` 为恰好 65,536 字节，`64KiBPlus11` 模拟 64 KiB 字段加 JSON 包装后的 65,547 字节。每个组合单独运行一次，以隔离进程内的缓冲池状态。例如
+
+```sh
+go test ./core -run '^$' -bench '^BenchmarkResponseCacheHitHTTP$/^AfterSmallWarmup$/^64KiB$' -benchtime=3000x -benchmem
+go test ./core -run '^$' -bench '^BenchmarkStaticSnapshotHitHTTP$/^AfterSmallWarmup$/^64KiBPlus11$' -benchtime=3000x -benchmem
+go test ./websocket -run '^$' -bench '^BenchmarkBroadcastRecipients$' -benchmem
+go test ./middleware -run '^$' -bench '^BenchmarkCacheWriteLocation$' -benchmem
 ```
 
 广播调度基准不包含网络 I/O。线上吞吐量和延迟还需要使用实际响应大小、缓存命中率、连接数及慢客户端比例做端到端压测。

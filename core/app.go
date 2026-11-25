@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/BinaryBinx/bingo/internal/requestcontext"
+	"github.com/BinaryBinx/bingo/internal/responsebody"
 	"github.com/BinaryBinx/bingo/internal/responsemeta"
 	"github.com/BinaryBinx/bingo/websocket"
 
@@ -138,6 +139,9 @@ func NewApp(config *Config) *App {
 	applyMultiCoreOptimization(config)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if config.ReduceMemoryUsage {
+		ctx = responsebody.WithPool(ctx)
+	}
 	work := requestcontext.NewWorkTracker()
 	ctx = requestcontext.WithWorkTracker(ctx, work)
 
@@ -300,8 +304,8 @@ func (app *App) handleRequest(ctx *fasthttp.RequestCtx) {
 	handler(ctx)
 	// A timeout can detach the handler's context while its worker still owns
 	// the request and response. Only inspect user values after a normal return.
-	if ctx.LastTimeoutErrorResponse() == nil {
-		armJSONBodyRecycle(ctx)
+	if app.config.ReduceMemoryUsage && ctx.LastTimeoutErrorResponse() == nil {
+		responsebody.Arm(ctx)
 	}
 }
 

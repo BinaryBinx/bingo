@@ -257,8 +257,9 @@ func TestCacheInvalidationLocationSameOriginAndExactTarget(t *testing.T) {
 	}
 	write := cache.Middleware(func(c *fasthttp.RequestCtx) {
 		// Request rewriting must not change which resource is invalidated.
-		c.Request.SetRequestURI("/rewritten")
+		c.Request.SetRequestURI("/elsewhere/rewritten")
 		c.Request.Header.SetHost("other.test")
+		c.URI().SetScheme("https")
 		c.Response.Header.Add("Location", "http://EXAMPLE.TEST/related?q=1#fragment")
 		c.Response.Header.Add("Content-Location", "relative")
 		c.Response.Header.Add("Content-Location", "//other.test/related?q=1")

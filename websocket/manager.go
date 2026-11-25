@@ -28,6 +28,7 @@ type ConnectionManager struct {
 	cleanupStop      context.CancelFunc
 	deliveries       sync.WaitGroup
 	broadcastGate    chan struct{}
+	broadcastScratch []*Connection // mu guards the slice header, broadcastGate guards its contents
 	broadcastWorkers connectionExecutor
 	shutdownDone     chan struct{}
 	shutdownErr      error
@@ -91,6 +92,7 @@ func (m *ConnectionManager) Remove(id string) {
 
 func (m *ConnectionManager) removeLocked(id string) {
 	delete(m.connections, id)
+	m.trimBroadcastScratchLocked()
 	if len(m.connections) == 0 && m.cleanupStop != nil {
 		m.cleanupStop()
 		m.cleanupStop = nil
@@ -118,11 +120,42 @@ func (m *ConnectionManager) Get(id string) (*Connection, bool) {
 func (m *ConnectionManager) GetAll() []*Connection {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	conns := make([]*Connection, 0, len(m.connections))
+	return m.snapshotLocked([]*Connection{})
+}
+
+// Both callers pass an empty slice. GetAll returns independent caller-owned
+// storage, while the broadcast gate grants exclusive use of the scratch slice.
+func (m *ConnectionManager) snapshotLocked(conns []*Connection) []*Connection {
+	if cap(conns) < len(m.connections) {
+		conns = make([]*Connection, 0, len(m.connections))
+	}
 	for _, conn := range m.connections {
 		conns = append(conns, conn)
 	}
 	return conns
+}
+
+func (m *ConnectionManager) broadcastRecipients() []*Connection {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshotLocked(m.broadcastScratch)
+}
+
+func (m *ConnectionManager) releaseBroadcastRecipients(conns []*Connection) {
+	clear(conns)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed.Load() {
+		m.broadcastScratch = conns[:0]
+		m.trimBroadcastScratchLocked()
+	}
+}
+
+func (m *ConnectionManager) trimBroadcastScratchLocked() {
+	// Drop a historical peak once the room has shrunk below half capacity.
+	if cap(m.broadcastScratch) > 2*len(m.connections) {
+		m.broadcastScratch = nil
+	}
 }
 
 func (m *ConnectionManager) Count() int {
@@ -191,7 +224,8 @@ func (m *ConnectionManager) broadcast(parent context.Context, kind coderws.Messa
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	conns := m.GetAll()
+	conns := m.broadcastRecipients()
+	defer m.releaseBroadcastRecipients(conns)
 	if len(conns) == 0 {
 		return nil
 	}
@@ -299,6 +333,7 @@ func (m *ConnectionManager) ShutdownWithContext(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.closed.Load() {
 		m.closed.Store(true)
+		m.broadcastScratch = nil
 		m.cancel()
 		go m.shutdown(ctx)
 	}

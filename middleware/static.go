@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BinaryBinx/bingo/internal/responsebody"
 	"github.com/valyala/fasthttp"
 )
 
@@ -111,12 +112,12 @@ func serveStaticSnapshot(ctx *fasthttp.RequestCtx, item staticSnapshot, cfg Stat
 	}
 	if selected, ranged := selectStaticRange(ctx, cfg, item.modTime, item.size, item.etag); ranged {
 		if selected.length > 0 {
-			ctx.SetBody(item.body[selected.start : selected.start+selected.length])
+			responsebody.SetCopy(ctx, item.body[selected.start:selected.start+selected.length])
 		}
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusOK)
-	ctx.SetBody(item.body)
+	responsebody.SetCopy(ctx, item.body)
 }
 
 // Root-scoped operations enforce the same path/symlink boundary in both APIs.

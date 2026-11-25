@@ -201,3 +201,27 @@ func BenchmarkPerformanceCacheWriteInvalidation(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkCacheWriteLocation(b *testing.B) {
+	for _, header := range []string{"None", "Location", "Content-Location"} {
+		b.Run(header, func(b *testing.B) {
+			cache := NewCacheHandler(CacheConfig{Duration: time.Hour})
+			defer cache.Close()
+			h := cache.Middleware(func(c *fasthttp.RequestCtx) {
+				c.SetStatusCode(fasthttp.StatusCreated)
+				if header != "None" {
+					c.Response.Header.Set(header, "../related?version=1")
+				}
+			})
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/api/resources/123")
+			ctx.Request.Header.SetHost("example.test")
+			ctx.Request.Header.SetMethod("POST")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				h(&ctx)
+			}
+		})
+	}
+}

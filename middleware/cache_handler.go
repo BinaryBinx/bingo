@@ -191,10 +191,7 @@ func (c *CacheHandler) handleWrite(ctx *fasthttp.RequestCtx, next fasthttp.Reque
 	guard := guardResponse(ctx)
 	// Capture before next: routing or application code may rewrite the request.
 	host, uri := strings.ToLower(string(ctx.Host())), cacheRequestTarget(ctx)
-	base, _ := url.ParseRequestURI(uri)
-	if base != nil {
-		base.Scheme, base.Host = string(ctx.URI().Scheme()), host
-	}
+	scheme := cacheRequestScheme(ctx)
 	next(ctx)
 	// Timeout can return while its worker still owns Response. Inside
 	// the worker, a successful late write must invalidate even after cancellation.
@@ -211,11 +208,16 @@ func (c *CacheHandler) handleWrite(ctx *fasthttp.RequestCtx, next fasthttp.Reque
 	if !c.invalidate(host, uri) {
 		return
 	}
-	if base == nil {
-		return
-	}
+	var base *url.URL
 	for _, header := range []string{"Location", "Content-Location"} {
 		for value := range responseHeaderValues(&ctx.Response.Header, header) {
+			if base == nil {
+				base, _ = url.ParseRequestURI(uri)
+				if base == nil {
+					return
+				}
+				base.Scheme, base.Host = scheme, host
+			}
 			reference, err := url.Parse(string(value))
 			if err != nil || reference.User != nil {
 				continue

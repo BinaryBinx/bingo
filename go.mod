@@ -7,8 +7,8 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/fasthttp/router v1.5.4
 	github.com/fasthttp/websocket v1.5.12
-	github.com/klauspost/compress v1.20.4
-	github.com/valyala/fasthttp v1.79.0
+	github.com/klauspost/compress v1.20.5
+	github.com/valyala/fasthttp v1.80.0
 	golang.org/x/sys v0.50.0
 )
 

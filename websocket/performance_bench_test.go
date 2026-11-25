@@ -50,3 +50,24 @@ func BenchmarkPerformanceBroadcastDispatch(b *testing.B) {
 		})
 	}
 }
+
+// Measure the recipient snapshot separately from scheduling and socket writes.
+func BenchmarkBroadcastRecipients(b *testing.B) {
+	for _, count := range []int{32, 1000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			m := NewConnectionManager()
+			for i := range count {
+				id := fmt.Sprint(i)
+				m.connections[id] = &Connection{id: id}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				conns := m.broadcastRecipients()
+				if len(conns) != count {
+					b.Fatal("incomplete recipient snapshot")
+				}
+				m.releaseBroadcastRecipients(conns)
+			}
+		})
+	}
+}

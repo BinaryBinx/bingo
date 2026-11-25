@@ -1,6 +1,8 @@
 package core
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -13,6 +15,66 @@ type observeJSONCleanup func()
 func (f observeJSONCleanup) Close() error {
 	f()
 	return nil
+}
+
+func TestSnapshotHitBodyOwnership(t *testing.T) {
+	body := strings.Repeat("ab", 32<<10) + "01234567890"
+	for _, mode := range []string{"Cache", "Static", "StaticRange"} {
+		for _, reduce := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/reduce=%t", mode, reduce), func(t *testing.T) {
+				cfg := DefaultConfig()
+				if !reduce {
+					cfg.ReduceMemoryUsage = false
+				}
+				app := NewApp(cfg)
+				file := installSnapshotRoute(t, app, mode != "Cache", body)
+				get := func(ranged bool) *fasthttp.RequestCtx {
+					var req fasthttp.Request
+					req.SetRequestURI("http://example.test/large")
+					if ranged {
+						req.Header.Set("Range", "bytes=1-65536")
+					}
+					ctx := new(fasthttp.RequestCtx)
+					ctx.Init(&req, nil, nil)
+					app.handleRequest(ctx)
+					return ctx
+				}
+				prime := get(false)
+				prime.Request.Reset()
+				prime.Response.Reset()
+				if file != "" {
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				ranged := mode == "StaticRange"
+				want, status := body, fasthttp.StatusOK
+				if ranged {
+					want, status = body[1:65537], fasthttp.StatusPartialContent
+				}
+				first := get(ranged)
+				defer first.Response.Reset()
+				if first.Response.StatusCode() != status || string(first.Response.Body()) != want {
+					t.Fatal("snapshot body or status mismatch")
+				}
+				if mode == "Cache" && string(first.Response.Header.Peek("X-Cache")) != "HIT" {
+					t.Fatal("expected a cache hit")
+				}
+				first.Response.Body()[0] = '!'
+				second := get(ranged)
+				defer second.Response.Reset()
+				if string(second.Response.Body()) != want || first.Response.Body()[0] != '!' {
+					t.Fatal("overlapping responses shared mutable storage")
+				}
+				second.Request.Reset()
+				first.Request.Reset()
+				if (len(first.Response.Body()) == 0) != reduce || (len(second.Response.Body()) == 0) != reduce {
+					t.Fatal("post-write buffer recycling did not respect ReduceMemoryUsage")
+				}
+			})
+		}
+	}
 }
 
 func TestLargeJSONBufferLifetime(t *testing.T) {

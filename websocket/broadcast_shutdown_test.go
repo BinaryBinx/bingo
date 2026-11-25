@@ -118,6 +118,31 @@ func TestEmptyBroadcastSkipsApplicationEncoding(t *testing.T) {
 	}
 }
 
+func TestBroadcastScratchReleasesRecipients(t *testing.T) {
+	m := NewConnectionManager()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		m.connections[id] = &Connection{id: id}
+	}
+	public := m.GetAll()
+	if err := m.BroadcastContext(context.Background(), make(chan int)); err == nil {
+		t.Fatal("expected an encoding error")
+	}
+	if cap(m.broadcastScratch) != len(public) {
+		t.Fatal("failed broadcast did not return its recipient storage")
+	}
+	for i, conn := range m.broadcastScratch[:cap(m.broadcastScratch)] {
+		if conn != nil || public[i] == nil {
+			t.Fatal("broadcast retained a peer or cleared a caller-owned snapshot")
+		}
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		m.Remove(id)
+	}
+	if m.broadcastScratch != nil {
+		t.Fatal("shrinking the room retained the peak recipient capacity")
+	}
+}
+
 func TestBroadcastEncodingErrorReleasesAdmission(t *testing.T) {
 	u, connection, client := reviewPair(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

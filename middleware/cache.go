@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/BinaryBinx/bingo/internal/requestcontext"
+	"github.com/BinaryBinx/bingo/internal/responsebody"
 
 	"github.com/valyala/fasthttp"
 )
@@ -247,7 +248,7 @@ func writeCachedResponse(ctx *fasthttp.RequestCtx, item responseSnapshot, now ti
 	ctx.Response.ResetBody()
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	// Cached snapshots are shared: responses must keep their own mutable body copy.
-	ctx.SetBody(item.body)
+	responsebody.SetCopy(ctx, item.body)
 	// Replace the first occurrence and append subsequent values, preserving outer headers.
 	for _, h := range item.headers {
 		if h.appendValue {
