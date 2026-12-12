@@ -44,6 +44,42 @@ func TestCacheHeaderSnapshotOwnsOriginalFields(t *testing.T) {
 	}
 }
 
+func TestCacheVariantGroupsRepeatedLinesInSchemaOrder(t *testing.T) {
+	// Exceed both stack buffers and interleave repeated fields. An independent
+	// field-by-field reference protects the key format on both read paths.
+	longName := "x-" + strings.Repeat("z", 110)
+	fields := []string{"x-a", "x-b", "x-empty", "x-missing", longName}
+	var h fasthttp.RequestHeader
+	h.DisableNormalizing()
+	h.Set(strings.ToUpper(longName), strings.Repeat("v", 1024))
+	h.Set("X-Empty", "")
+	for i := range 12 {
+		h.Add("x-B", fmt.Sprintf("b;%d:", i))
+		h.Add("X-a", fmt.Sprintf("%d:;a", i))
+		h.Add("X-Ignored", "ignored")
+	}
+	var reference strings.Builder
+	for _, field := range fields {
+		fmt.Fprintf(&reference, "%d:%s", len(field), field)
+		for name, value := range h.All() {
+			if strings.EqualFold(string(name), field) {
+				fmt.Fprintf(&reference, "%d:%s", len(value), value)
+			}
+		}
+		reference.WriteByte(';')
+	}
+	var snapshot cacheRequestHeaders
+	snapshot.copyFrom(&h)
+	want := reference.String()
+	if cacheVariant(fields, &h) != want || snapshot.variant(fields) != want {
+		t.Fatal("lookup and snapshot must preserve the original length-framed field order")
+	}
+	h.Del("X-Empty")
+	if cacheVariant(fields, &h) == want {
+		t.Fatal("missing field collided with empty field")
+	}
+}
+
 func TestCacheHeaderPoolBoundsIdleMemory(t *testing.T) {
 	for _, kind := range []string{"large-value", "many-fields"} {
 		t.Run(kind, func(t *testing.T) {

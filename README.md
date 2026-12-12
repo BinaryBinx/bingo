@@ -40,7 +40,7 @@ Bingo 是基于 [fasthttp](https://github.com/valyala/fasthttp)、[fasthttp/rout
 
 ## 快速开始
 
-最低 Go 版本为 1.27.4，与 `go.mod` 保持一致；启用 `GOTOOLCHAIN=auto` 时会自动选择满足要求的工具链。
+最低 Go 版本为 1.27.5，与 `go.mod` 保持一致。启用 `GOTOOLCHAIN=auto` 时会自动选择满足要求的工具链。
 
 ### 1. 运行基础REST API示例
 ```bash
@@ -281,6 +281,7 @@ app.GET("/ws", func(ctx *core.RequestContext) {
 
 WebSocket 默认读写超时仍为 30 秒，设为 0 可禁用对应操作超时。连接管理器默认空闲期限为 1 小时，收到 ping/pong 也刷新活动时间；无连接时停止清理任务。聊天示例继续使用独立的有界发送队列，以隔离慢客户端。
 
+升级成功后框架会自动登记连接。`ConnectionManager.Remove` 只移除登记。需要恢复登记时，`Add` 只接受原管理器中仍然有效的连接。未初始化、已关闭、重复登记或属于其他管理器的连接都会返回 `false`。
 
 ## 运行模式
 
@@ -341,7 +342,11 @@ Timeout 超时返回 408，但不能强制终止 Go 业务函数。数据库、H
 
 `Cache` 默认最多保存 10000 项、64 MiB 快照数据，每项最多 1 MiB（包括正文、键和头部估算开销）。命中查询使用 32 个分片；淘汰采用二次机会算法（近似 LRU），热点读取无需逐次修改淘汰链。条目与字节预算仍为全局上限，不按分片切割。到期自动回收，无常驻清理 goroutine。自动按 `Vary` 区分响应；额外的请求头维度使用与正文共用预算的索引，索引也计入条目上限。带 Cookie、Authorization、条件头或缓存控制头的请求跳过共享缓存；共享缓存只应安装在公开路由。`StaticWithConfig` 提供对应的静态文件预算；默认 1000 项、64 MiB 总预算、1 MiB 单文件、1 分钟保留期，命中时仍检查文件元数据。静态文件支持 `If-Modified-Since` / 304，HEAD 只返回元数据；设置 `TTL < 0` 可禁用静态文件快照缓存。缓存容量和 TTL 应按业务调整。
 
-单次写入最多检查 64 个淘汰候选，给近期命中的条目第二次机会；达到上限后直接淘汰最旧候选，避免全热缓存触发整库轮转。这个扫描预算由同一次写入的所有淘汰共用；较大的新条目仍可能需要实际移除多个旧条目来满足容量上限。响应缓存与静态快照缓存共用此策略。
+响应快照按正文缓冲区的实际容量计费。正文刚超过 64 KiB 时，缓冲区可能比正文长几 KiB。超过单项或总预算时，当前请求仍收到完整响应，缓存跳过这次写入。
+
+`Origin` 和 `Accept-Encoding` 始终参与缓存分组，缺失与值为空的请求头分开处理。字段名匹配忽略大小写，即使关闭了 fasthttp 的字段名规范化也一样。多个 `Origin` 会让请求绕过共享缓存。多个 `Accept-Encoding` 和其他 `Vary` 字段的同名行会保留各自的顺序。
+
+单次写入最多检查 64 个淘汰候选，给近期命中的条目第二次机会。达到上限后直接淘汰最旧候选，避免全热缓存触发整库轮转。这个扫描预算由同一次写入的所有淘汰共用。较大的新条目仍可能需要实际移除多个旧条目来满足容量上限。响应缓存与静态快照缓存共用此策略。
 
 缓存未命中时，用独立的连续字节缓冲保存原始请求头，确保下游改写请求后仍按原来的 `Vary` 维度入库。临时快照池在所有缓存实例之间共享，最多保留 64 个空闲对象，每个对象的字节缓冲容量不超过 16 KiB、字段索引容量不超过 256；大请求正常处理，超出上限的缓冲用完丢弃。原请求、正文及 fasthttp 内部缓冲不会被池引用；缓存命中不使用该池。
 
@@ -464,6 +469,8 @@ go test ./internal/requestcontext -run '^$' -bench '^BenchmarkPerformance' -benc
 go test ./examples/websocket -run '^$' -bench '^BenchmarkUserList$' -benchmem -count=3
 go test ./middleware -run '^$' -bench '^BenchmarkStaticFileTCP$' -benchmem -count=3
 go test ./middleware -run '^$' -bench '^BenchmarkStaticBodyRead$' -benchmem -count=3
+go test ./middleware -run '^$' -bench '^BenchmarkStaticUncachedAfterSmallWarmup$' -benchmem -count=3
+go test ./middleware -run '^$' -bench '^BenchmarkCacheVaryDimensions$' -benchmem -count=3
 go test ./middleware -run '^$' -bench '^BenchmarkPerformanceCacheHitParallel' -benchmem '-cpu=1,8,16'
 go test ./middleware -run '^$' -bench '^BenchmarkCacheEvictionAllHot$' -benchmem -benchtime=200x -count=3
 go test ./middleware -run '^$' -fuzz '^FuzzStaticRangeAndETag$' -fuzztime=30s

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"iter"
 	"net/http"
 	"slices"
@@ -80,18 +81,15 @@ func (c *CacheHandler) Middleware(next fasthttp.RequestHandler) fasthttp.Request
 			}
 			return
 		}
-		if privateCacheRequest(&ctx.Request.Header) || hasResponseSignature(&ctx.Response.Header) {
+		var key responseCacheKey
+		if !key.readPublicHeaders(&ctx.Request.Header) || hasResponseSignature(&ctx.Response.Header) {
 			next(ctx)
 			return
 		}
 		guard := guardResponse(ctx)
-		key := responseCacheKey{
-			scheme:   cacheRequestScheme(ctx),
-			host:     strings.ToLower(string(ctx.Host())),
-			uri:      cacheRequestTarget(ctx),
-			encoding: strings.ToLower(joinHeaderValues(ctx.Request.Header.PeekAll("Accept-Encoding"))),
-			origin:   string(ctx.Request.Header.Peek("Origin")),
-		}
+		key.scheme = cacheRequestScheme(ctx)
+		key.host = strings.ToLower(string(ctx.Host()))
+		key.uri = cacheRequestTarget(ctx)
 		stripe := c.invalidationStripe(key.host, key.uri)
 		var generation uint64
 		var started time.Time
@@ -196,7 +194,14 @@ func (c *CacheHandler) Middleware(next fasthttp.RequestHandler) fasthttp.Request
 		if cost > cfg.MaxEntryBytes || cost > cfg.MaxBytes {
 			return
 		}
-		item := responseSnapshot{body: append([]byte(nil), body...), headers: headers, stored: now, age: age, requestID: hasHeaderValue(responseHeaderValues(&ctx.Response.Header, "X-Request-ID"))}
+		// The clone can retain a larger allocation, especially just above 64 KiB.
+		// Charge its full capacity before publishing either the body or its index.
+		snapshotBody := bytes.Clone(body)
+		cost += int64(cap(snapshotBody) - len(body))
+		if cost > cfg.MaxEntryBytes || cost > cfg.MaxBytes {
+			return
+		}
+		item := responseSnapshot{body: snapshotBody, headers: headers, stored: now, age: age, requestID: hasHeaderValue(responseHeaderValues(&ctx.Response.Header, "X-Request-ID"))}
 		// Serialize only publication and invalidation for this fixed stripe.
 		// An old origin request may finish, but cannot repopulate a new epoch.
 		stripe.mu.Lock()
@@ -264,51 +269,56 @@ func writeCachedResponse(ctx *fasthttp.RequestCtx, item responseSnapshot, now ti
 	ctx.Response.Header.Set("X-Cache", "HIT")
 }
 
-func privateCacheRequest(h *fasthttp.RequestHeader) bool {
-	seenOrigin := false
-	for key, value := range h.All() {
-		if len(key) == 0 {
+// Collect base dimensions during the policy scan so mixed-case and repeated
+// lines are handled identically with or without fasthttp normalization.
+func (key *responseCacheKey) readPublicHeaders(h *fasthttp.RequestHeader) bool {
+	var encoding strings.Builder
+	for k, value := range h.All() {
+		if len(k) == 0 {
 			continue
 		}
-		name := string(key)
-		first := key[0] | 0x20
-		if len(value) == 0 && first != 'o' {
-			continue
-		}
+		name := string(k)
 		// Header names are ASCII tokens. Most application and tracing fields
 		// can be excluded by their first byte, without walking the policy list.
-		switch first {
+		switch k[0] | 0x20 {
 		case 'o':
 			if strings.EqualFold(name, "Origin") {
-				if seenOrigin {
-					return true
+				if key.origin != "" {
+					return false
 				}
-				seenOrigin = true
+				// Prefix even an empty value to distinguish an absent field.
+				key.origin = ":" + string(value)
 			}
 		case 'a':
 			if strings.EqualFold(name, "Authorization") {
-				return true
+				return false
+			}
+			if strings.EqualFold(name, "Accept-Encoding") {
+				line := bytes.TrimSpace(value)
+				encoding.Grow(cacheVariantFrameLen(len(line)))
+				writeCacheVariantFrame(&encoding, line)
 			}
 		case 'c':
 			if strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "Cache-Control") {
-				return true
+				return false
 			}
 		case 'i':
 			if strings.EqualFold(name, "If-Range") || strings.EqualFold(name, "If-Match") ||
 				strings.EqualFold(name, "If-None-Match") || strings.EqualFold(name, "If-Modified-Since") || strings.EqualFold(name, "If-Unmodified-Since") {
-				return true
+				return false
 			}
 		case 'p':
 			if strings.EqualFold(name, "Pragma") {
-				return true
+				return false
 			}
 		case 'r':
 			if strings.EqualFold(name, "Range") {
-				return true
+				return false
 			}
 		}
 	}
-	return false
+	key.encoding = strings.ToLower(encoding.String())
+	return true
 }
 
 func joinHeaderValues(values [][]byte) string {
@@ -478,17 +488,4 @@ func cacheVaryFields(h *fasthttp.ResponseHeader) ([]string, bool) {
 	}
 	slices.Sort(fields)
 	return fields, true
-}
-func cacheVariant(fields []string, h *fasthttp.RequestHeader) string {
-	var key strings.Builder
-	for _, field := range fields {
-		writeCacheVariantFrame(&key, field)
-		h.VisitAll(func(k, v []byte) {
-			if strings.EqualFold(string(k), field) {
-				writeCacheVariantFrame(&key, string(v))
-			}
-		})
-		key.WriteByte(';')
-	}
-	return key.String()
 }

@@ -4,13 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"github.com/valyala/fasthttp"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/valyala/fasthttp"
 )
 
 func requestContext(t *testing.T, uri string, headers map[string]string) *fasthttp.RequestCtx {
@@ -23,6 +24,49 @@ func requestContext(t *testing.T, uri string, headers map[string]string) *fastht
 	}
 	t.Cleanup(ctx.Response.Reset)
 	return ctx
+}
+
+func TestCacheBaseDimensionsPreserveCaseInsensitiveLines(t *testing.T) {
+	for _, disable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disable-normalization=%t", disable), func(t *testing.T) {
+			cache := NewCacheHandler(CacheConfig{Duration: time.Minute})
+			defer cache.Close()
+			calls := 0
+			h := cache.Middleware(func(c *fasthttp.RequestCtx) {
+				calls++
+				c.Response.Header.Set("Vary", "Origin, Accept-Encoding")
+				c.SetBodyString(fmt.Sprint(calls))
+			})
+			for _, tc := range []struct{ lines, body, result string }{
+				{"", "1", "MISS"},
+				{"origin: https://a.test\r\n", "2", "MISS"},
+				{"Origin: https://b.test\r\n", "3", "MISS"},
+				{"ORIGIN: https://a.test\r\n", "2", "HIT"},
+				{"origin: \r\n", "4", "MISS"},
+				{"accept-encoding: \r\n", "5", "MISS"},
+				{"Accept-Encoding: \r\n", "5", "HIT"},
+				{"accept-encoding: gzip\r\n", "6", "MISS"},
+				{"ACCEPT-ENCODING: identity\r\n", "7", "MISS"},
+				{"Accept-Encoding: GZIP\r\n", "6", "HIT"},
+				{"Accept-Encoding: gzip\r\naccept-encoding: gzip;q=0\r\n", "8", "MISS"},
+				{"origin: https://a.test\r\nOrigin: https://b.test\r\n", "9", ""},
+				{"", "1", "HIT"},
+			} {
+				c := requestContext(t, "/", nil)
+				if disable {
+					c.Request.Header.DisableNormalizing()
+				}
+				wire := "GET / HTTP/1.1\r\nHost: example.test\r\n" + tc.lines + "\r\n"
+				if err := c.Request.Header.Read(bufio.NewReader(strings.NewReader(wire))); err != nil {
+					t.Fatal(err)
+				}
+				h(c)
+				if string(c.Response.Body()) != tc.body || string(c.Response.Header.Peek("X-Cache")) != tc.result {
+					t.Fatalf("%q: got body=%q cache=%q, want %q/%q", tc.lines, c.Response.Body(), c.Response.Header.Peek("X-Cache"), tc.body, tc.result)
+				}
+			}
+		})
+	}
 }
 
 func TestCacheDoesNotSharePrivateResponses(t *testing.T) {

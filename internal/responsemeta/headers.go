@@ -32,6 +32,12 @@ func errorResponseField(name string) bool {
 // ResetError removes metadata describing the old representation, including
 // trailers and signatures, while retaining security, CORS and tracing headers.
 func ResetError(ctx *fasthttp.RequestCtx, status int, body string) {
+	// A failed handler may have scheduled an upgrade or suppressed the body.
+	// fasthttp still applies HEAD semantics when sending the replacement.
+	ctx.Hijack(nil)
+	ctx.HijackSetNoResponse(false)
+	ctx.Response.SkipBody = false
+
 	// Also discard original trailers and non-canonical spellings when callers
 	// explicitly disabled fasthttp's header-name normalization.
 	var names []string

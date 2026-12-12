@@ -46,19 +46,13 @@ func NewConnectionManager() *ConnectionManager {
 	}
 }
 
+// Add re-registers a live connection previously removed from this manager.
 func (m *ConnectionManager) Add(conn *Connection) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if conn == nil || (conn.manager != nil && conn.manager != m) || conn.IsClosed() || m.closed.Load() ||
+	if conn == nil || conn.manager != m || conn.conn == nil || conn.id == "" || conn.IsClosed() || m.closed.Load() ||
 		(m.maxConns > 0 && len(m.connections)+len(m.pending) >= m.maxConns) {
 		return false
-	}
-	if conn.ctx == nil {
-		conn.manager = m
-		conn.ctx, conn.cancel = context.WithCancel(context.Background())
-		conn.readGate, conn.writeGate = make(chan struct{}, 1), make(chan struct{}, 1)
-		conn.closeDone = make(chan struct{})
-		conn.touch()
 	}
 	return m.addLocked(conn)
 }

@@ -2,12 +2,14 @@ package middleware
 
 import (
 	"fmt"
-	"github.com/valyala/fasthttp"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/valyala/fasthttp"
 )
 
 func TestCompressNegotiationAndVary(t *testing.T) {
@@ -116,6 +118,9 @@ func TestCORSOrdinaryOptionsAndExistingVary(t *testing.T) {
 
 func TestRecoveryClearsPartialRepresentation(t *testing.T) {
 	handler := Recovery()(func(ctx *fasthttp.RequestCtx) {
+		ctx.Hijack(func(net.Conn) { t.Error("stale hijack") })
+		ctx.HijackSetNoResponse(true)
+		ctx.Response.SkipBody = true
 		ctx.Response.Header.Set("Content-Encoding", "gzip")
 		ctx.Response.Header.Set("Location", "/elsewhere")
 		ctx.Response.Header.Set("Content-Length", "999")
@@ -123,6 +128,9 @@ func TestRecoveryClearsPartialRepresentation(t *testing.T) {
 	})
 	ctx := requestContext(t, "/", nil)
 	handler(ctx)
+	if ctx.Hijacked() || ctx.HijackNoResponse() || ctx.Response.SkipBody {
+		t.Fatal("recovered response would not be sent")
+	}
 	if ctx.Response.StatusCode() != 500 || string(ctx.Response.Body()) != "Internal Server Error" {
 		t.Fatal("invalid error")
 	}

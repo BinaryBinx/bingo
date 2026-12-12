@@ -73,7 +73,7 @@ func acceptsGzip(value string) bool {
 }
 func requestAcceptsGzip(h *fasthttp.RequestHeader) bool {
 	p := gzipPreference{-1, -1}
-	for _, line := range h.PeekAll("Accept-Encoding") {
+	for _, line := range requestHeaderValues(h, "Accept-Encoding") {
 		p.add(line)
 	}
 	return p.accepts()
@@ -94,17 +94,48 @@ func hasCacheDirective(h *fasthttp.ResponseHeader, wanted string) bool {
 
 // addVary 将字段追加到 Vary 头，保留既有的协商维度（如 CORS 的 Origin）
 func addVary(h *fasthttp.ResponseHeader, field string) {
+	if h.NormalizingDisabled() {
+		for line := range responseHeaderValues(h, "Vary") {
+			if varyIncludes(string(line), field) {
+				return
+			}
+		}
+		h.Add("Vary", field)
+		return
+	}
 	existing := joinHeaderValues(h.PeekAll("Vary"))
 	if existing == "" {
 		h.Set("Vary", field)
-		return
+	} else if !varyIncludes(existing, field) {
+		h.Set("Vary", existing+", "+field)
 	}
+}
+
+func varyIncludes(existing, field string) bool {
 	for v := range strings.SplitSeq(existing, ",") {
-		if strings.TrimSpace(v) == "*" || strings.EqualFold(strings.TrimSpace(v), field) {
-			return
+		v = strings.TrimSpace(v)
+		if v == "*" || strings.EqualFold(v, field) {
+			return true
 		}
 	}
-	h.Set("Vary", existing+", "+field)
+	return false
+}
+
+func dropStrongETag(h *fasthttp.ResponseHeader) {
+	names := []string{"ETag"}
+	if h.NormalizingDisabled() {
+		names = responseFieldNames(h, "ETag")
+	}
+	for _, name := range names {
+		for _, tag := range h.PeekAll(name) {
+			if !bytes.HasPrefix(bytes.TrimSpace(tag), []byte("W/")) {
+				for _, spelling := range names {
+					h.Del(spelling)
+				}
+				return
+			}
+		}
+	}
 }
 
 // CompressConfig controls buffered gzip responses. Zero values use the default
@@ -192,7 +223,7 @@ func CompressWithConfig(cfg CompressConfig) func(fasthttp.RequestHandler) fastht
 			body := ctx.Response.Body()
 			statusCode := ctx.Response.StatusCode()
 			if statusCode < 200 || len(body) < cfg.MinSize || statusCode == fasthttp.StatusPartialContent || statusCode == fasthttp.StatusNoContent || statusCode == fasthttp.StatusNotModified ||
-				len(ctx.Response.Header.Peek("Content-Encoding")) > 0 {
+				len(ctx.Response.Header.ContentEncoding()) > 0 {
 				return
 			}
 
@@ -231,11 +262,7 @@ func CompressWithConfig(cfg CompressConfig) func(fasthttp.RequestHandler) fastht
 
 			ctx.Response.SetBody(buf.Bytes())
 			ctx.Response.Header.Set("Content-Encoding", "gzip")
-			if etag := string(ctx.Response.Header.Peek("ETag")); etag != "" && !strings.HasPrefix(etag, "W/") {
-				ctx.Response.Header.Del("ETag")
-			}
-			// 合并而非覆盖 Vary，保留压缩前已声明的协商维度（如 Origin）
-			addVary(&ctx.Response.Header, "Accept-Encoding")
+			dropStrongETag(&ctx.Response.Header)
 			ctx.Response.Header.Del("Content-Length")
 		}
 	}

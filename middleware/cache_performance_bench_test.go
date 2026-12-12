@@ -100,6 +100,45 @@ func BenchmarkPerformanceCacheMissHeadersParallel(b *testing.B) {
 	})
 }
 
+// Keep the total request header count fixed as the Vary schema grows.
+func BenchmarkCacheVaryDimensions(b *testing.B) {
+	for _, count := range []int{0, 1, 4, 12} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			cache := NewCacheHandler(CacheConfig{Duration: time.Hour})
+			defer cache.Close()
+			var c fasthttp.RequestCtx
+			defer c.Response.Reset()
+			c.Request.SetRequestURI("/public")
+			var fields []string
+			for i := range 24 {
+				name := fmt.Sprintf("X-Dimension-%d", i)
+				c.Request.Header.Set(name, "blue")
+				if i < count {
+					fields = append(fields, name)
+				}
+			}
+			vary := strings.Join(fields, ",")
+			calls := 0
+			h := cache.Middleware(func(c *fasthttp.RequestCtx) {
+				calls++
+				if vary != "" {
+					c.Response.Header.Set("Vary", vary)
+				}
+				c.SetBodyString("abc")
+			})
+			h(&c)
+			b.ReportAllocs()
+			for b.Loop() {
+				c.Response.Reset()
+				h(&c)
+			}
+			if calls != 1 || string(c.Response.Header.Peek("X-Cache")) != "HIT" {
+				b.Fatal("expected only cache hits")
+			}
+		})
+	}
+}
+
 func BenchmarkPerformanceCacheVaryHit(b *testing.B) {
 	cache := NewCacheHandler(CacheConfig{Duration: time.Minute})
 	defer cache.Close()

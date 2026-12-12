@@ -78,7 +78,7 @@ func CORS(allowedOrigins, allowedMethods, allowedHeaders []string) func(fasthttp
 	}
 	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		return func(ctx *fasthttp.RequestCtx) {
-			origin := string(ctx.Request.Header.Peek("Origin"))
+			origin := requestHeaderValue(&ctx.Request.Header, "Origin")
 			if !allowAll {
 				addVary(&ctx.Response.Header, "Origin")
 			}
@@ -93,7 +93,7 @@ func CORS(allowedOrigins, allowedMethods, allowedHeaders []string) func(fasthttp
 			ctx.Response.Header.Set("Access-Control-Allow-Headers", headers)
 			ctx.Response.Header.Set("Access-Control-Max-Age", "86400")
 			responsemeta.PublishTimeoutHeaders(ctx)
-			if ctx.IsOptions() && origin != "" && len(ctx.Request.Header.Peek("Access-Control-Request-Method")) != 0 {
+			if ctx.IsOptions() && origin != "" && requestHeaderValue(&ctx.Request.Header, "Access-Control-Request-Method") != "" {
 				ctx.SetStatusCode(fasthttp.StatusNoContent)
 				return
 			}
@@ -171,7 +171,7 @@ func RateLimit(requestsPerSecond int) func(fasthttp.RequestHandler) fasthttp.Req
 func Auth(authFunc func(token string) bool) func(fasthttp.RequestHandler) fasthttp.RequestHandler {
 	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		return func(ctx *fasthttp.RequestCtx) {
-			token := string(ctx.Request.Header.Peek("Authorization"))
+			token := requestHeaderValue(&ctx.Request.Header, "Authorization")
 			if len(token) >= 7 && strings.EqualFold(token[:7], "Bearer ") {
 				token = strings.TrimSpace(token[7:])
 			}

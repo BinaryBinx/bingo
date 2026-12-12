@@ -105,14 +105,14 @@ func selectStaticRange(ctx *fasthttp.RequestCtx, cfg StaticConfig, modified time
 	if cfg.DisableRange {
 		return selected, false
 	}
-	values := ctx.Request.Header.PeekAll("Range")
+	values := requestHeaderValues(&ctx.Request.Header, "Range")
 	if len(values) != 1 {
 		return selected, false
 	}
 	// PeekAll reuses its result slice on the next lookup. Keep the field bytes
 	// before looking up If-Range so that its value cannot replace Range here.
 	value := bytes.TrimSpace(values[0])
-	if conditions := ctx.Request.Header.PeekAll("If-Range"); len(conditions) > 0 {
+	if conditions := requestHeaderValues(&ctx.Request.Header, "If-Range"); len(conditions) > 0 {
 		if len(conditions) != 1 {
 			return selected, false
 		}

@@ -382,8 +382,9 @@ func (app *App) wrapHandler(handler RequestHandler) fasthttp.RequestHandler {
 		reqCtx := acquireRequestContext()
 		reqCtx.RequestCtx = ctx
 		reqCtx.app = app
-		// 仅在需要记录请求日志时记录起始时间，避免 release 模式下无谓开销
-		if app.currentRunMode() == RunModeDebug {
+		// 同一个请求的计时和日志使用相同的模式，即使处理期间切换了运行模式。
+		debugRequest := app.currentRunMode() == RunModeDebug
+		if debugRequest {
 			reqCtx.startTime = time.Now()
 		}
 
@@ -399,7 +400,7 @@ func (app *App) wrapHandler(handler RequestHandler) fasthttp.RequestHandler {
 			handler(reqCtx)
 		}()
 
-		if app.currentRunMode() == RunModeDebug {
+		if debugRequest {
 			app.logRequest(reqCtx)
 		}
 

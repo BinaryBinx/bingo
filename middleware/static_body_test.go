@@ -11,6 +11,44 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+type replacedStaticStream struct{ closed bool }
+
+func (*replacedStaticStream) Read([]byte) (int, error) { panic("drained previous stream") }
+func (s *replacedStaticStream) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestStaticDisabledSnapshotsTransferOwnedBody(t *testing.T) {
+	root := t.TempDir()
+	body := strings.Repeat("x", 64<<10)
+	writeStaticFixture(t, root, body)
+	s, err := NewStaticHandler(root, StaticConfig{TTL: -1, Immutable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	h := s.Middleware(func(*fasthttp.RequestCtx) { t.Fatal("missing asset") })
+	first := requestContext(t, "/asset.txt", nil)
+	stream := new(replacedStaticStream)
+	first.SetBodyStream(stream, -1)
+	h(first)
+	if !stream.closed || first.Response.IsBodyStream() || string(first.Response.Body()) != body {
+		t.Fatal("uncached response did not replace the previous stream")
+	}
+	first.Response.Body()[0] = 'a'
+	second := requestContext(t, "/asset.txt", nil)
+	h(second)
+	if string(second.Response.Body()) != body || first.Response.Body()[0] != 'a' {
+		t.Fatal("uncached responses share mutable storage")
+	}
+	s.cache.mu.Lock()
+	defer s.cache.mu.Unlock()
+	if len(s.cache.items) != 0 || s.cache.bytes != 0 || s.cache.timer != nil {
+		t.Fatal("disabled snapshots retained cache state")
+	}
+}
+
 func TestStaticBodyPresizingHandlesMutableFiles(t *testing.T) {
 	for _, tc := range []struct {
 		name, before, after string

@@ -60,6 +60,55 @@ func TestCacheRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
+func TestCacheChargesRetainedBodyCapacity(t *testing.T) {
+	for _, size := range []int{64 << 10, (64 << 10) + 11} {
+		for _, vary := range []bool{false, true} {
+			t.Run(fmt.Sprintf("size=%d/vary=%t", size, vary), func(t *testing.T) {
+				body := strings.Repeat("x", size)
+				check := func(maxBytes, maxEntry int64, wantEntries int) (int64, int64) {
+					t.Helper()
+					c := NewCacheHandler(CacheConfig{Duration: time.Minute, MaxBytes: maxBytes, MaxEntryBytes: maxEntry})
+					defer c.Close()
+					h := c.Middleware(func(ctx *fasthttp.RequestCtx) {
+						if vary {
+							ctx.Response.Header.Set("Vary", "X-Test")
+						}
+						ctx.SetBodyString(body)
+					})
+					ctx := requestContext(t, "/body", map[string]string{"X-Test": "blue"})
+					h(ctx)
+					if string(ctx.Response.Body()) != body {
+						t.Fatal("cache admission changed the response")
+					}
+					c.cache.mu.Lock()
+					defer c.cache.mu.Unlock()
+					if len(c.cache.items) != wantEntries {
+						t.Fatalf("limits %d/%d: got %d entries, want %d", maxBytes, maxEntry, len(c.cache.items), wantEntries)
+					}
+					var bodyCost int64
+					for _, e := range c.cache.items {
+						if len(e.value.body) != 0 {
+							bodyCost = e.cost
+							if bodyCost < int64(cap(e.value.body)+responseCacheEntryOverhead) {
+								t.Fatalf("capacity %d undercharged at %d bytes", cap(e.value.body), bodyCost)
+							}
+						}
+					}
+					return c.cache.bytes, bodyCost
+				}
+				entries := 1
+				if vary {
+					entries++
+				}
+				total, entry := check(0, 0, entries)
+				check(total, entry, entries)
+				check(total-1, entry, 0)
+				check(total, entry-1, 0)
+			})
+		}
+	}
+}
+
 func TestCacheFreshnessAndConditionalRequests(t *testing.T) {
 	for _, cc := range []string{"max-age=0", "max-age=-1", "max-age=9223372036854775807", "max-age=10, max-age=20"} {
 		t.Run(cc, func(t *testing.T) {

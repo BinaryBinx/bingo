@@ -134,14 +134,20 @@ func serveStatic(ctx *fasthttp.RequestCtx, r *os.Root, cfg StaticConfig, cache *
 	}
 	immutable := cfg.Immutable || (cfg.ImmutablePrefix != "" && strings.HasPrefix(name, cfg.ImmutablePrefix))
 	name = filepath.FromSlash(strings.TrimPrefix(name, "/"))
-	item, cached := cache.get(name, time.Now())
+	var item staticSnapshot
+	var cached bool
+	if cfg.TTL > 0 {
+		item, cached = cache.get(name, time.Now())
+	}
 	if cached && immutable {
 		serveStaticSnapshot(ctx, item, cfg)
 		return true
 	}
 	info, err := r.Stat(name)
 	if err != nil || !info.Mode().IsRegular() {
-		cache.delete(name)
+		if cached {
+			cache.delete(name)
+		}
 		return false
 	}
 	etag := staticETag(cfg, info)
@@ -157,36 +163,34 @@ func serveStatic(ctx *fasthttp.RequestCtx, r *os.Root, cfg StaticConfig, cache *
 		staticMetadata(ctx, info, contentType, etag, cfg.DisableRange)
 		return true
 	}
-	cache.delete(name)
+	if cached {
+		cache.delete(name)
+	}
 	f, err := openStaticFile(r, name)
 	if err != nil {
 		return false
 	}
-	transferred := false
+	ownsFile := true
 	defer func() {
 		// A user ETag callback or an old response stream's Close can panic.
 		// Keep ownership until handing a new stream to fasthttp succeeds.
-		if !transferred {
+		if ownsFile {
 			_ = f.Close()
 		}
 	}()
 	// A replacement between Stat and Open must still be a regular file in Root.
 	info, err = f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		f.Close()
 		return false
 	}
 	etag = staticETag(cfg, info)
 	if staticMetadata(ctx, info, contentType, etag, cfg.DisableRange) {
-		f.Close()
 		return true
 	}
 	if selected, ranged := selectStaticRange(ctx, cfg, info.ModTime(), info.Size(), etag); ranged {
 		if selected.length > 0 {
 			streamStaticRange(ctx, f, selected)
-			transferred = true
-		} else {
-			f.Close()
+			ownsFile = false
 		}
 		return true
 	}
@@ -196,22 +200,29 @@ func serveStatic(ctx *fasthttp.RequestCtx, r *os.Root, cfg StaticConfig, cache *
 		// use an unknown length below so the complete file can be streamed.
 		ctx.SetStatusCode(fasthttp.StatusOK)
 		ctx.SetBodyStream(f, int(info.Size()))
-		transferred = true
+		ownsFile = false
 		return true
 	}
 	data, streamed, err := staticBody(ctx, f, info, cfg.MaxEntryBytes)
+	ownsFile = false // staticBody closed the file or transferred it to fasthttp.
 	if err != nil {
 		resetErrorResponse(ctx, fasthttp.StatusInternalServerError, "Internal Server Error")
 		return true
 	}
 	if streamed {
-		transferred = true
+		return true
+	}
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	if cfg.TTL < 0 {
+		// No shared snapshot will retain data. Transfer the file buffer to the
+		// response, closing any previous stream before SwapBody can drain it.
+		_ = ctx.Response.CloseBodyStream()
+		ctx.Response.SwapBody(data)
 		return true
 	}
 	item = staticSnapshot{body: data, modTime: info.ModTime(), size: int64(len(data)), contentType: contentType, lastModified: info.ModTime().UTC().Format(http.TimeFormat), etag: etag}
 	cost := int64(cap(data)) + int64(len(name)+len(item.contentType)+len(item.lastModified)+len(item.etag)+224)
 	cache.put(name, item, cost, time.Now().Add(cfg.TTL))
-	ctx.SetStatusCode(fasthttp.StatusOK)
 	ctx.SetBody(data)
 	return true
 }
@@ -272,18 +283,15 @@ func staticResponseMetadata(ctx *fasthttp.RequestCtx, modified time.Time, size i
 	if contentType != "" {
 		ctx.SetContentType(contentType)
 	}
-	ctx.Response.Header.Set("Last-Modified", lastModified)
-	ctx.Response.Header.Del("Content-Range")
-	if etag != "" {
-		ctx.Response.Header.Set("ETag", etag)
-	} else {
-		ctx.Response.Header.Del("ETag")
-	}
+	h := &ctx.Response.Header
+	setStaticField(h, "Last-Modified", lastModified)
+	deleteResponseField(h, "Content-Range")
+	setStaticField(h, "ETag", etag)
+	var ranges string
 	if !disableRange {
-		ctx.Response.Header.Set("Accept-Ranges", "bytes")
-	} else {
-		ctx.Response.Header.Del("Accept-Ranges")
+		ranges = "bytes"
 	}
+	setStaticField(h, "Accept-Ranges", ranges)
 	if status := staticPreconditionStatus(ctx, modified, etag); status != 0 {
 		staticPreconditionResponse(ctx, status)
 		return true
@@ -297,23 +305,32 @@ func staticResponseMetadata(ctx *fasthttp.RequestCtx, modified time.Time, size i
 	return false
 }
 
+func setStaticField(h *fasthttp.ResponseHeader, name, value string) {
+	if value == "" || h.NormalizingDisabled() {
+		deleteResponseField(h, name)
+	}
+	if value != "" {
+		h.Set(name, value)
+	}
+}
+
 // Evaluate without mutating Response so a later failed Open can safely fall
 // through to a dynamic route. Preserve RFC precondition precedence on all paths.
 func staticPreconditionStatus(ctx *fasthttp.RequestCtx, modified time.Time, etag string) int {
-	if values := ctx.Request.Header.PeekAll("If-Match"); len(values) > 0 {
+	if values := requestHeaderValues(&ctx.Request.Header, "If-Match"); len(values) > 0 {
 		if !staticETagListMatches(values, etag, true) {
 			return fasthttp.StatusPreconditionFailed
 		}
-	} else if values := ctx.Request.Header.PeekAll("If-Unmodified-Since"); len(values) == 1 {
+	} else if values := requestHeaderValues(&ctx.Request.Header, "If-Unmodified-Since"); len(values) == 1 {
 		if since, err := http.ParseTime(string(values[0])); err == nil && modified.Truncate(time.Second).After(since) {
 			return fasthttp.StatusPreconditionFailed
 		}
 	}
-	if values := ctx.Request.Header.PeekAll("If-None-Match"); len(values) > 0 {
+	if values := requestHeaderValues(&ctx.Request.Header, "If-None-Match"); len(values) > 0 {
 		if staticETagListMatches(values, etag, false) {
 			return fasthttp.StatusNotModified
 		}
-	} else if values := ctx.Request.Header.PeekAll("If-Modified-Since"); len(values) == 1 {
+	} else if values := requestHeaderValues(&ctx.Request.Header, "If-Modified-Since"); len(values) == 1 {
 		if since, err := http.ParseTime(string(values[0])); err == nil && !modified.Truncate(time.Second).After(since) {
 			return fasthttp.StatusNotModified
 		}

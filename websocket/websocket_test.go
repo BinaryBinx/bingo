@@ -2,35 +2,46 @@ package websocket
 
 import (
 	"context"
-
 	"testing"
 	"time"
 )
 
-// newTestConnection 构造仅用于管理器测试的伪连接（无底层 conn）
-func newTestConnection(manager *ConnectionManager) *Connection {
-	c := &Connection{
-		manager: manager,
-		id:      generateID(),
-		cancel:  func() {},
+func TestManagerAddRequiresLiveConnection(t *testing.T) {
+	u := testUpgrader(t)
+	m := u.manager
+	if m.Add(nil) || m.Add(new(Connection)) || m.Add(&Connection{manager: m, id: "incomplete"}) || m.Count() != 0 {
+		t.Fatal("accepted an uninitialized connection")
 	}
-	c.lastActivity.Store(time.Now().UnixNano())
-	return c
+	if err := m.BroadcastTextContext(t.Context(), "empty"); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := testPair(t, u)
+	if m.Add(conn) || testUpgrader(t).manager.Add(conn) {
+		t.Fatal("accepted a duplicate or foreign connection")
+	}
+	m.Remove(conn.ID())
+	if !m.Add(conn) || m.Count() != 1 {
+		t.Fatal("failed to re-register a live connection")
+	}
+	conn.CloseNow()
+	if m.Add(conn) || m.Count() != 0 {
+		t.Fatal("re-registered a closed connection")
+	}
 }
 
 // TestManagerRejectsAddAfterShutdown Shutdown 后不得再接受新连接
 func TestManagerRejectsAddAfterShutdown(t *testing.T) {
-	m := NewConnectionManager()
-	c1 := newTestConnection(m)
-	if !m.Add(c1) {
-		t.Fatal("expected add to succeed before shutdown")
-	}
+	u := testUpgrader(t)
+	m := u.manager
+	_, peer := testPair(t, u)
+	peer.CloseRead(t.Context())
+	c2, _ := testPair(t, u)
+	m.Remove(c2.ID())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	m.Shutdown(ctx)
 
-	c2 := newTestConnection(m)
 	if m.Add(c2) {
 		t.Fatal("expected add to fail after shutdown")
 	}
@@ -41,12 +52,11 @@ func TestManagerRejectsAddAfterShutdown(t *testing.T) {
 
 // TestManagerShutdownBounded Shutdown 应在期限内完成，不因串行关闭握手拖住退出
 func TestManagerShutdownBounded(t *testing.T) {
-	m := NewConnectionManager()
+	u := testUpgrader(t)
+	m := u.manager
 	for i := 0; i < 40; i++ {
-		c := newTestConnection(m)
-		if !m.Add(c) {
-			t.Fatal("failed to add test connection")
-		}
+		_, peer := testPair(t, u)
+		peer.CloseRead(t.Context())
 	}
 
 	start := time.Now()

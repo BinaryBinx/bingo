@@ -1,13 +1,97 @@
 package core
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/BinaryBinx/bingo/middleware"
+	"github.com/BinaryBinx/bingo/websocket"
+	coderws "github.com/coder/websocket"
 	"github.com/valyala/fasthttp"
 )
+
+func TestHandlerRecoveryCancelsWebSocketUpgrade(t *testing.T) {
+	app := reviewLatestApp(t)
+	upgrader := app.GetWebSocketUpgrader()
+	var entered atomic.Bool
+	app.GET("/", func(c *RequestContext) {
+		err := upgrader.UpgradeFastHTTP(c.RequestCtx, func(conn *websocket.Connection) {
+			entered.Store(true)
+			conn.CloseNow()
+		})
+		if err != nil {
+			t.Errorf("schedule upgrade: %v", err)
+		}
+		panic("after scheduling upgrade")
+	})
+	url := servePhaseApp(t, app)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	peer, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(url, "http"), nil)
+	if peer != nil {
+		peer.CloseNow()
+	}
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if err == nil || resp == nil || resp.StatusCode != http.StatusInternalServerError || entered.Load() {
+		t.Fatalf("unexpected upgrade after panic: response=%v err=%v entered=%t", resp, err, entered.Load())
+	}
+}
+
+func TestHandlerRecoveryRestoresBody(t *testing.T) {
+	app := reviewLatestApp(t)
+	app.GET("/", func(c *RequestContext) {
+		c.Response.SkipBody = true
+		panic("before writing body")
+	})
+	url := servePhaseApp(t, app)
+	client := http.Client{Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusInternalServerError || string(body) != "Internal Server Error" {
+		t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+}
+
+func TestRequestLoggingUsesInitialRunMode(t *testing.T) {
+	app := reviewLatestApp(t)
+	var log bytes.Buffer
+	app.logger.logger.SetOutput(&log)
+	app.SetRunMode(RunModeRelease)
+	app.GET("/", func(c *RequestContext) {
+		if app.IsDebug() {
+			app.SetRunMode(RunModeRelease)
+		} else {
+			app.SetRunMode(RunModeDebug)
+		}
+		c.String(200, "done")
+	})
+	for _, wantLog := range []bool{false, true} {
+		log.Reset()
+		var req fasthttp.Request
+		req.SetRequestURI("/")
+		var ctx fasthttp.RequestCtx
+		ctx.Init(&req, nil, nil)
+		app.handleRequest(&ctx)
+		ctx.Response.Reset()
+		if strings.Contains(log.String(), "GET / ") != wantLog {
+			t.Fatalf("want request log=%t, got %q", wantLog, log.String())
+		}
+	}
+}
 
 func TestHandlerRecoveryDropsOldIntegrityHeaders(t *testing.T) {
 	app := reviewLatestApp(t)

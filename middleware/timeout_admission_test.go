@@ -1,12 +1,14 @@
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BinaryBinx/bingo/internal/requestcontext"
@@ -14,17 +16,54 @@ import (
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
-// A broken user closer can panic while fasthttp prepares a native 429 response,
-// before its timeout worker is started. Subsequent closes succeed so Recovery
-// and test cleanup can finish without masking the admission bookkeeping error.
-type panicOnceAdmissionStream struct{ closes atomic.Int32 }
+// Subsequent closes succeed so the test can detect a second cleanup attempt.
+type panicOnceTimeoutStream struct{ closes atomic.Int32 }
 
-func (*panicOnceAdmissionStream) Read([]byte) (int, error) { return 0, io.EOF }
-func (s *panicOnceAdmissionStream) Close() error {
+func (*panicOnceTimeoutStream) Read([]byte) (int, error) { return 0, io.EOF }
+func (s *panicOnceTimeoutStream) Close() error {
 	if s.closes.Add(1) == 1 {
-		panic("admission response stream Close")
+		panic("timeout response stream Close")
 	}
 	return nil
+}
+
+func TestTimeoutOwnsLateStreamCleanup(t *testing.T) {
+	// Start fasthttp's process-wide Date updater outside the synctest bubble.
+	var header fasthttp.ResponseHeader
+	_ = header.Header()
+	synctest.Test(t, func(t *testing.T) {
+		stream := &panicOnceTimeoutStream{}
+		release := make(chan struct{})
+		h := Timeout(time.Second)(func(c *fasthttp.RequestCtx) {
+			<-release
+			c.SetBodyStream(stream, -1)
+		})
+		server := fasthttp.Server{Handler: h}
+		conn, client := net.Pipe()
+		defer client.Close()
+		done := make(chan error, 1)
+		go func() { done <- server.ServeConn(conn) }()
+		if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		var resp fasthttp.Response
+		defer resp.Reset()
+		if err := resp.Read(bufio.NewReader(client)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		// Wait for the detached worker and any native cleanup to finish.
+		synctest.Wait()
+		if resp.StatusCode() != fasthttp.StatusRequestTimeout {
+			t.Fatalf("status=%d", resp.StatusCode())
+		}
+		if n := stream.closes.Load(); n != 1 {
+			t.Fatalf("late stream closed %d times, want one protected close", n)
+		}
+	})
 }
 
 func TestTimeoutAdmissionPanicReleasesTrackedWorkAndConcurrency(t *testing.T) {
@@ -32,7 +71,7 @@ func TestTimeoutAdmissionPanicReleasesTrackedWorkAndConcurrency(t *testing.T) {
 	parent := requestcontext.WithWorkTracker(context.Background(), tracker)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
-	badStream := &panicOnceAdmissionStream{}
+	badStream := &panicOnceTimeoutStream{}
 	limiter := ConcurrencyLimit(2)
 	timed := limiter(Timeout(20 * time.Millisecond)(func(c *fasthttp.RequestCtx) {
 		if string(c.Path()) == "/occupy" {

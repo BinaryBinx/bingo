@@ -76,15 +76,20 @@ func Timeout(duration time.Duration) func(fasthttp.RequestHandler) fasthttp.Requ
 			if deadline, ok := workContext.Deadline(); ok && !time.Now().Before(deadline) {
 				<-workContext.Done()
 			}
-			// A cooperating handler may finish as the context timer fires, just
-			// before fasthttp's timer is selected. Still report a deadline expiry.
-			if workContext.Err() == context.DeadlineExceeded && ctx.LastTimeoutErrorResponse() == nil {
-				ctx.TimeoutError("Request timeout")
-			}
 			if response := ctx.LastTimeoutErrorResponse(); response != nil {
-				execution.headers.Apply(&response.Header)
-				execution.abandon(ctx)
+				// fasthttp 1.82 cleans up native timeouts when its last handler
+				// exits. Retain the context explicitly before our tracked cleanup
+				// can run, so only one owner closes streams and user resources.
+				ctx.TimeoutErrorWithResponse(response)
+			} else if workContext.Err() == context.DeadlineExceeded {
+				// A cooperating handler can finish at its context deadline just
+				// before fasthttp's timer fires. Still report a deadline expiry.
+				ctx.TimeoutError("Request timeout")
+			} else {
+				return
 			}
+			execution.headers.Apply(&ctx.LastTimeoutErrorResponse().Header)
+			execution.abandon(ctx)
 		}
 	}
 }
@@ -156,7 +161,7 @@ func (execution *timeoutExecution) abandon(ctx *fasthttp.RequestCtx) {
 	}
 }
 
-// fasthttp detaches timed-out contexts instead of returning them to its pool.
+// TimeoutErrorWithResponse leaves cleanup of the retained context to us.
 // Once the worker has finished, close late streams and user io.Closers and remove
 // multipart temporary files explicitly; GC cannot release arbitrary resources.
 // No other goroutine accesses these fields now; the timeout snapshot is untouched.
